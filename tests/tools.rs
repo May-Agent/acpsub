@@ -551,6 +551,22 @@ async fn send_steer_never_answered_overruns_wait() {
 /// the wire — then chains without a `done` interlude.
 #[tokio::test(flavor = "multi_thread")]
 async fn send_steer_becomes_turn_on_serializing_agent() {
+    serialized_steers("hold", &[("PERMISSION", "perm:allow-1")]).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn consecutive_steers_settle_before_the_client_queue() {
+    serialized_steers(
+        "hold two",
+        &[
+            ("PERMISSION", "perm:allow-1"),
+            ("RUN echo second-steer", "term:second-steer"),
+        ],
+    )
+    .await;
+}
+
+async fn serialized_steers(hold: &str, steers: &[(&str, &str)]) {
     if !python3() {
         eprintln!("skipping: python3 not found");
         return;
@@ -558,7 +574,7 @@ async fn send_steer_becomes_turn_on_serializing_agent() {
     let dir = tempfile::tempdir().unwrap();
     let (state, tools) = test_state(dir.path());
     let tools = Arc::new(tools);
-    let mut args = spawn_args(dir.path(), "hold");
+    let mut args = spawn_args(dir.path(), hold);
     args["agent"] = json!("queueagent");
     let sid = spawn_id(&tools, args).await;
 
@@ -575,16 +591,21 @@ async fn send_steer_becomes_turn_on_serializing_agent() {
     // report is the bound signal.
     let waiter = bound_wait(&tools, &sid).await;
 
-    // The steer parks agent-side, releasing turn 1; it then runs as turn 2.
-    let steered = call_json(
-        &tools,
-        "send",
-        json!({"session_id": sid.as_str(), "prompt": "PERMISSION", "policy": "steer"}),
-    )
-    .await;
-    assert_eq!(steered["state"], "submitted", "{steered}");
-    assert_eq!(steered["steer_id"], 1, "{steered}");
-    assert_eq!(steered["turn"], 1, "{steered}");
+    // The agent releases turn 1 only once all steers have arrived.
+    let mut expected = Vec::new();
+    for (i, (prompt, _)) in steers.iter().enumerate() {
+        let id = i + 1;
+        let steered = call_json(
+            &tools,
+            "send",
+            json!({"session_id": sid.as_str(), "prompt": prompt, "policy": "steer"}),
+        )
+        .await;
+        assert_eq!(steered["state"], "submitted", "{steered}");
+        assert_eq!(steered["steer_id"], id, "{steered}");
+        assert_eq!(steered["turn"], 1, "{steered}");
+        expected.push(json!({"steer_id": id, "outcome": "turn", "turn": id + 1}));
+    }
 
     // Turn 1 ends before the steer resolves — the steer's own turn has to
     // run first — so the wait returning with the steer's outcome is the
@@ -592,64 +613,55 @@ async fn send_steer_becomes_turn_on_serializing_agent() {
     let first = bound_wait_result(waiter).await;
     assert_eq!(first["turn"], 1, "{first}");
     assert_eq!(first["state"], "done", "{first}");
-    assert_eq!(
-        first["steers"],
-        json!([{"steer_id": 1, "outcome": "turn", "turn": 2}]),
-        "{first}"
-    );
+    assert_eq!(first["steers"], json!(expected), "{first}");
+    assert_eq!(first["reply"], "Hello world", "{first}");
 
     // Wait on the real signal, not a poll deadline: `rt.notify` fires when
     // turn 1 settles, when the steered prompt materializes as its own turn,
-    // and when each turn ends — so block on it until all three turns are
+    // and when each turn ends — so block on it until all turns are
     // recorded. The timeout only turns a hang into a failure.
     let sub = state.get(&sid).expect("live subagent");
-    let three_turns = async {
+    let queued_turn = steers.len() + 2;
+    let all_turns = async {
         loop {
             let notified = sub.rt.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
             {
                 let inner = sub.rt.inner.lock().expect("inner poisoned");
-                if inner.turns.len() == 3 && matches!(inner.status, Status::Done(_)) {
+                if inner.turns.len() == queued_turn && matches!(inner.status, Status::Done(_)) {
                     return;
                 }
             }
             notified.await;
         }
     };
-    tokio::time::timeout(std::time::Duration::from_secs(60), three_turns)
+    tokio::time::timeout(std::time::Duration::from_secs(60), all_turns)
         .await
-        .expect("subagent did not record three turns");
+        .expect("subagent did not record all turns");
 
     let status = call_json(&tools, "status", json!({"session_id": sid.as_str()})).await;
     assert_eq!(status["state"], "done", "{status}");
-    assert_eq!(status["turns"], 3, "{status}");
+    assert_eq!(status["turns"], queued_turn, "{status}");
     assert_eq!(status["queued"], json!([]), "{status}");
     assert_eq!(status["steers"], json!([]), "{status}");
 
-    let second = call_json(
-        &tools,
-        "result",
-        json!({"session_id": sid.as_str(), "turn": 2}),
-    )
-    .await;
-    assert!(
-        second["reply"].as_str().unwrap().contains("perm:allow-1"),
-        "{second}"
-    );
-    let third = call_json(
-        &tools,
-        "result",
-        json!({"session_id": sid.as_str(), "turn": 3}),
-    )
-    .await;
-    assert!(
-        third["reply"]
-            .as_str()
-            .unwrap()
-            .contains("term:queue-fired"),
-        "{third}"
-    );
+    let replies = steers
+        .iter()
+        .map(|&(_, reply)| reply)
+        .chain(["term:queue-fired"]);
+    for (i, reply) in replies.enumerate() {
+        let result = call_json(
+            &tools,
+            "result",
+            json!({"session_id": sid.as_str(), "turn": i + 2}),
+        )
+        .await;
+        assert!(
+            result["reply"].as_str().unwrap().contains(reply),
+            "{result}"
+        );
+    }
 }
 
 /// On an agent declared `steer = "folded"`, a steer the agent folds into

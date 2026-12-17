@@ -245,7 +245,7 @@ def begin_turn(request_id, text):
         # event, never on a delay.
         while not os.path.exists(text[len("gated "):]):
             time.sleep(0.02)
-    if text in ("wait", "gather", "hold"):
+    if text in ("wait", "gather", "hold", "hold two"):
         return
     if text == "loops":
         # A busy-looping turn: tc-1 and an edit call stay in progress for
@@ -573,7 +573,7 @@ def on_prompt(request_id, params):
             return
         if os.environ.get("FAKE_QUEUE_PROMPTS") == "1":
             queued.append((request_id, text))
-            if pending_text == "hold":
+            if pending_text == "hold" or (pending_text == "hold two" and len(queued) == 2):
                 finish_prompt()
             return
         steered.append(request_id)

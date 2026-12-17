@@ -1,6 +1,6 @@
 //! The ACP transport over an executor-started agent process.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::process::ExitStatus;
 use std::sync::{Arc, Mutex};
@@ -15,6 +15,13 @@ use crate::executor::ProcessHandle;
 
 type Result<T> = std::result::Result<T, RpcError>;
 
+/// The task responsible for a v1 prompt response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Prompt {
+    Turn(u64),
+    Steer(u64),
+}
+
 /// What the wire tee queues: `session/update` payloads for the
 /// transcript, and the boundary a `session/prompt` response marks — an
 /// update before it belongs to the turn the response ended, one after it
@@ -24,7 +31,7 @@ pub enum TeeItem {
     /// A `session/update` payload, in wire order.
     Update(Value),
     /// A `session/prompt` response passed here.
-    PromptEnd,
+    PromptEnd(Prompt),
 }
 
 /// A queue of `session/update` payloads teed off the wire for the
@@ -40,6 +47,8 @@ pub struct UpdateTee {
     pub queue: Arc<Mutex<VecDeque<TeeItem>>>,
     /// Wakes the flusher task.
     pub notify: Arc<Notify>,
+    /// `prompt_send` serializes registration in outbound request order.
+    pub(crate) outgoing: Arc<Mutex<VecDeque<Prompt>>>,
 }
 
 impl UpdateTee {
@@ -49,6 +58,7 @@ impl UpdateTee {
         Self {
             queue: Arc::new(Mutex::new(VecDeque::new())),
             notify: Arc::new(Notify::new()),
+            outgoing: Arc::default(),
         }
     }
 }
@@ -63,7 +73,7 @@ pub struct ProcessTransport<R, W> {
     tee: Option<UpdateTee>,
     /// `session/prompt` request ids still unanswered: their responses
     /// mark turn boundaries in `tee`.
-    prompt_ids: Arc<Mutex<HashSet<RequestId>>>,
+    prompt_ids: HashMap<RequestId, Prompt>,
 }
 
 impl<R, W> fmt::Debug for ProcessTransport<R, W> {
@@ -82,7 +92,7 @@ impl<R: AsyncRead + Send + Unpin, W: AsyncWrite + Send + Unpin> ProcessTransport
             lines: Lines::new(stdout, stdin),
             process,
             tee: Some(tee),
-            prompt_ids: Arc::new(Mutex::new(HashSet::new())),
+            prompt_ids: HashMap::new(),
         }
     }
 
@@ -116,14 +126,10 @@ impl<R: AsyncRead + Send + Unpin, W: AsyncWrite + Send + Unpin> Transport
                 }
             }
             Some(Inbound::Response(response)) => {
-                let boundary = response.id.as_ref().is_some_and(|id| {
-                    self.prompt_ids
-                        .lock()
-                        .expect("prompt ids poisoned")
-                        .remove(id)
-                });
-                if boundary {
-                    self.tee_push(TeeItem::PromptEnd);
+                if let Some(id) = &response.id
+                    && let Some(prompt) = self.prompt_ids.remove(id)
+                {
+                    self.tee_push(TeeItem::PromptEnd(prompt));
                 }
             }
             _ => {}
@@ -132,15 +138,18 @@ impl<R: AsyncRead + Send + Unpin, W: AsyncWrite + Send + Unpin> Transport
     }
 
     fn send(&mut self, msg: &Outbound) -> impl Future<Output = Result<()>> + Send {
-        // Track `session/prompt` request ids so their responses mark the
-        // tee's turn boundary — updates after it belong to a next turn.
-        if let Outbound::Request(request) = msg
+        // Only v1 registers prompts. Its dedicated steering extension
+        // consumes a registration but does not end a turn.
+        if let Some(tee) = &self.tee
+            && let Outbound::Request(request) = msg
+            && matches!(
+                request.method.as_str(),
+                "session/prompt" | "_session/steering"
+            )
+            && let Some(prompt) = tee.outgoing.lock().expect("outgoing poisoned").pop_front()
             && request.method == "session/prompt"
         {
-            self.prompt_ids
-                .lock()
-                .expect("prompt ids poisoned")
-                .insert(request.id.clone());
+            self.prompt_ids.insert(request.id.clone(), prompt);
         }
         self.lines.send(msg)
     }
