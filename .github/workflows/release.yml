@@ -2,28 +2,21 @@ name: Release
 
 # Entry points:
 #
-# * `push` to `dev` (any merge): `release-plz release-pr` refreshes the
-#   version-bump pull request — against `dev`, never `main`, because the
-#   PR source gate only lets `dev` into `main`. The bump then rides the
-#   ordinary dev→main merge. release-plz's own `release` leg must NOT run
-#   on dev: it would publish and tag a not-yet-released version straight
-#   off the dev push, ahead of main. Only `release-pr` runs here, as the
-#   release-plz binary — MarcoIeni/release-plz-action always runs both
-#   legs, which is exactly how the unmergeable main-bound bump PRs were
-#   created.
-# * `push` to `main` (a merged dev→main release PR): `release-plz
-#   release` publishes the crate to crates.io over OIDC trusted
-#   publishing, tags `v<version>` and creates the GitHub release — then
-#   the `dist` matrix and `release-assets` chain off the tag it created
-#   in this same run. Chaining inside one workflow is required because a
-#   tag pushed under GITHUB_TOKEN triggers no follow-up workflow.
+# * `push` to `main`: `release-plz release-pr` refreshes the version-bump
+#   pull request, while `release-plz release` publishes any version whose
+#   release pull request has just merged. Publishing authenticates to
+#   crates.io over OIDC trusted publishing, tags `v<version>` and creates
+#   the GitHub release — then the `dist` matrix and `release-assets` chain
+#   off the tag it created in this same run. Chaining inside one workflow
+#   is required because a tag pushed under GITHUB_TOKEN triggers no
+#   follow-up workflow.
 # * `workflow_dispatch` with a `tag` input: re-runs the dist and asset
 #   jobs for an existing release tag — the recovery path for a failed
 #   build leg, and the way to attach binaries to a release cut before
 #   this pipeline existed.
 on:
   push:
-    branches: [dev, main]
+    branches: [main]
   workflow_dispatch:
     inputs:
       tag:
@@ -45,9 +38,9 @@ jobs:
   release-pr:
     name: Refresh the release pull request
     runs-on: ubuntu-latest
-    if: github.event_name == 'push' && github.ref == 'refs/heads/dev'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     concurrency:
-      group: release-plz-dev
+      group: release-plz-main
       cancel-in-progress: false
     permissions:
       contents: write
@@ -55,7 +48,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: dev
+          ref: main
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
       # The gnu build, not install-action's musl one: musl misreports the main-thread stack and pest >= 2.9.3's stack guard then fails every changelog template (lexoliu/acpsub#109).
