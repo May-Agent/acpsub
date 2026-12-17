@@ -35,7 +35,7 @@ use crate::registry::{LastTurn, Registry, RegistryEntry, persist};
 use crate::services::Services;
 use crate::terminal::Terminals;
 use crate::transcript::TranscriptWriter;
-use crate::transport::ProcessTransport;
+use crate::transport::{ProcessTransport, Prompt, TeeItem};
 
 /// Number of agent stderr lines retained for error reporting.
 const STDERR_TAIL_LINES: usize = 100;
@@ -709,12 +709,7 @@ pub struct Inner {
     /// the materializers hold it until the settle frees `current` rather
     /// than attributing to the dying one.
     pub ending: Option<u64>,
-    /// The highest turn whose end the streams already reported: the
-    /// session broadcast's `TurnEnded` and the tee's prompt-response
-    /// boundary both set it. Untracked traffic that precedes it still
-    /// belongs to that turn — a v1-synthesized state event reaches the
-    /// materializers behind its own end — while traffic after it can
-    /// materialize a steered prompt's own turn.
+    /// Last wire boundary released by its settling prompt task.
     pub turn_ended: Option<u64>,
     /// A materialized steer turn staged while the turn it follows still
     /// occupies `current`: untracked post-end traffic lands here until
@@ -987,28 +982,7 @@ fn replay_transcript(text: &str) -> Vec<Turn> {
         if let Some(update) = record.get("update")
             && let Some(update) = parse_update(update)
         {
-            match update {
-                SessionUpdate::AgentMessageChunk(chunk) => {
-                    if let Some(text) = chunk.content.as_text() {
-                        turn.reply.push_str(text);
-                    }
-                }
-                SessionUpdate::ToolCallUpdate(call) => {
-                    note_call_update(turn, &call);
-                }
-                SessionUpdate::ToolCallContentChunk(chunk) => {
-                    turn.latest_tool_call = Some(chunk.tool_call_id.as_str().to_string());
-                }
-                SessionUpdate::PlanUpdate(plan) => {
-                    if let Open::Known(aither_acp::domain::Plan::Items(items)) = plan.plan {
-                        turn.plan = items.entries;
-                    }
-                }
-                SessionUpdate::CurrentModeUpdate(mode) => {
-                    turn.mode = Some(mode.current_mode_id.as_str().to_string());
-                }
-                _ => {}
-            }
+            apply_turn_update(turn, update);
         }
         if let Some(reason) = record.get("stop_reason") {
             turn.ended_at = ts.or(turn.ended_at);
@@ -1027,6 +1001,41 @@ fn replay_transcript(text: &str) -> Vec<Turn> {
     turns.into_values().collect()
 }
 
+/// Live and replayed turns consume the same ordered updates.
+fn apply_turn_update(turn: &mut Turn, update: SessionUpdate) {
+    match update {
+        SessionUpdate::AgentMessageChunk(chunk) => {
+            if let Some(text) = chunk.content.as_text() {
+                turn.reply.push_str(text);
+            }
+        }
+        SessionUpdate::AgentMessage(message) => {
+            if let aither_acp::domain::Patch::Set(blocks) = message.content {
+                for block in blocks {
+                    if let Some(text) = block.as_text() {
+                        turn.reply.push_str(text);
+                    }
+                }
+            }
+        }
+        SessionUpdate::ToolCallUpdate(call) => {
+            note_call_update(turn, &call);
+        }
+        SessionUpdate::ToolCallContentChunk(chunk) => {
+            turn.latest_tool_call = Some(chunk.tool_call_id.as_str().to_string());
+        }
+        SessionUpdate::PlanUpdate(plan) => {
+            if let Open::Known(aither_acp::domain::Plan::Items(items)) = plan.plan {
+                turn.plan = items.entries;
+            }
+        }
+        SessionUpdate::CurrentModeUpdate(mode) => {
+            turn.mode = Some(mode.current_mode_id.as_str().to_string());
+        }
+        _ => {}
+    }
+}
+
 /// Parse a transcript `update` payload: the canonical domain shape (v2
 /// wire, or v1 transcripts written before the dual-stack migration) into
 /// one domain `SessionUpdate`, via the codec for v1-shaped records.
@@ -1042,64 +1051,94 @@ pub(crate) fn parse_update(value: &serde_json::Value) -> Option<SessionUpdate> {
     }
 }
 
+/// v2 acknowledges a prompt before the turn ends, unlike v1.
+fn register_prompt(sub: &Subagent, prompt: Prompt) {
+    if sub.client.protocol_version() == 1 {
+        sub.rt
+            .tee
+            .outgoing
+            .lock()
+            .expect("outgoing poisoned")
+            .push_back(prompt);
+    }
+}
+
+/// A mutex alone orders tasks by poll time, not by response arrival.
+/// Leave the wire free for the earlier response while waiting for it.
+async fn response_slot(rt: &SubRuntime, prompt: Prompt) -> tokio::sync::OwnedMutexGuard<()> {
+    loop {
+        let notified = rt.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let wire = rt.prompt_send.clone().lock_owned().await;
+        flush_teed(rt).await;
+        let blocked = {
+            let queue = rt.tee.queue.lock().expect("tee queue poisoned");
+            // No marker on a disconnected request or a detached steer.
+            queue
+                .iter()
+                .position(|item| matches!(item, TeeItem::PromptEnd(key) if *key == prompt))
+                .is_some_and(|index| index != 0)
+        };
+        if !blocked {
+            return wire;
+        }
+        drop(wire);
+        notified.await;
+    }
+}
+
+/// Only the response at the head can expose the next batch of updates.
+/// A rejection or folded steer may answer without ending the active turn.
+fn advance_response(rt: &SubRuntime, prompt: Prompt, turn: Option<u64>) {
+    let mut queue = rt.tee.queue.lock().expect("tee queue poisoned");
+    if matches!(queue.front(), Some(TeeItem::PromptEnd(key)) if *key == prompt) {
+        if let Some(n) = turn {
+            let mut inner = rt.inner.lock().expect("inner poisoned");
+            inner.ending = Some(n);
+            inner.turn_ended = Some(n);
+        }
+        queue.pop_front();
+        drop(queue);
+        rt.tee.notify.notify_one();
+    }
+}
+
 /// Drain the transcript tee and append `update` records for every queued
 /// payload, in wire order. Caller holds `writer`.
 async fn drain_teed(rt: &SubRuntime, writer: &mut TranscriptWriter) {
     loop {
-        let item = rt.tee.queue.lock().expect("tee queue poisoned").pop_front();
-        let Some(item) = item else {
-            break;
+        let update = {
+            let mut queue = rt.tee.queue.lock().expect("tee queue poisoned");
+            if !matches!(queue.front(), Some(TeeItem::Update(_))) {
+                return;
+            }
+            match queue.pop_front() {
+                Some(TeeItem::Update(update)) => update,
+                _ => unreachable!("queue locked across the front check"),
+            }
         };
+        let parsed = parse_update(&update);
         let turn_n = {
             let mut inner = rt.inner.lock().expect("inner poisoned");
-            if matches!(item, crate::transport::TeeItem::PromptEnd) {
-                // The ended turn's settle still holds `current`: the
-                // updates queued behind the boundary belong to a next
-                // turn, so leave them teed — the post-settle flush drains
-                // them into the materialized turn. Once the settle ran
-                // (`current` is gone or a newer turn), the marker is
-                // spent.
-                let settling = inner
-                    .current
-                    .as_ref()
-                    .is_some_and(|turn| inner.ending == Some(turn.n));
-                if settling {
-                    rt.tee
-                        .queue
-                        .lock()
-                        .expect("tee queue poisoned")
-                        .push_front(crate::transport::TeeItem::PromptEnd);
-                    return;
-                }
-                // The boundary is spent: every teed update after it
-                // belongs to a next turn.
-                inner.turn_ended = inner.turns.last().map(|turn| turn.n);
-                continue;
-            }
-            let crate::transport::TeeItem::Update(update) = item else {
-                continue;
-            };
-            // Untracked traffic means the agent is running a turn we did
-            // not open: a steered prompt that landed after its target
-            // ended. Only teed traffic past the turn's end marker counts
-            // — updates ahead of it belong to the settled turn — and only
-            // turn traffic at that: a mode, config, info or usage update
-            // arrives outside turns too. While the settle holds
-            // `current` the steered turn stages into `next_turn`.
-            let post_end = inner
-                .current
-                .as_ref()
-                .is_some_and(|turn| inner.turn_ended == Some(turn.n))
-                || (inner.current.is_none()
-                    && inner.turn_ended.is_some()
-                    && inner.turn_ended == inner.turns.last().map(|turn| turn.n));
-            if post_end
-                && parse_update(&update).is_some_and(|update| tee_activity(&update))
+            let post_end = inner.current.as_ref().map_or_else(
+                || {
+                    inner
+                        .turns
+                        .last()
+                        .is_some_and(|turn| inner.turn_ended == Some(turn.n))
+                },
+                |turn| inner.ending == Some(turn.n),
+            );
+            if inner.next_turn.is_none()
+                && post_end
+                && parsed.as_ref().is_some_and(tee_activity)
                 && let Some(owner) = oldest_steer(&inner)
             {
                 let staged = Turn {
                     n: next_turn_number(&inner) + u64::from(inner.current.is_some()),
                     started_at: Some(jiff::Timestamp::now()),
+                    on_wire: true,
                     ..Turn::default()
                 };
                 inner.pending_turn_start = None;
@@ -1107,23 +1146,27 @@ async fn drain_teed(rt: &SubRuntime, writer: &mut TranscriptWriter) {
                 if inner.current.is_none() {
                     inner.current = Some(staged);
                     inner.status = Status::Running;
-                } else if inner.next_turn.is_none() {
+                } else {
                     inner.next_turn = Some(staged);
                 }
+                rt.notify.notify_waiters();
             }
-            (
-                inner
-                    .next_turn
-                    .as_ref()
-                    .or(inner.current.as_ref())
-                    .map_or(0, |turn| turn.n),
-                update,
-            )
+            let Inner {
+                next_turn, current, ..
+            } = &mut *inner;
+            let n = next_turn.as_mut().or(current.as_mut()).map_or(0, |turn| {
+                if let Some(parsed) = parsed {
+                    apply_turn_update(turn, parsed);
+                }
+                turn.n
+            });
+            drop(inner);
+            n
         };
         let record = serde_json::json!({
             "ts": now(),
-            "turn": turn_n.0,
-            "update": turn_n.1,
+            "turn": turn_n,
+            "update": update,
         });
         if let Err(error) = writer.append(&record).await {
             warn!(subagent = %rt.session_label(), %error, "transcript append failed");
@@ -1171,9 +1214,7 @@ pub(crate) async fn transcript_append(
     writer.append(record).await
 }
 
-/// Fold a domain `tool_call_update` into the turn's summary (used by
-/// [`replay_transcript`]; live traffic arrives as `SessionEvent::ToolCall`
-/// snapshots through [`handler::note_tool_call`]).
+/// Fold a domain `tool_call_update` into the turn summary.
 fn note_call_update(turn: &mut Turn, update: &aither_acp::domain::ToolCallUpdate) {
     let seen = jiff::Timestamp::now();
     turn.latest_tool_call = Some(update.tool_call_id.as_str().to_string());
@@ -2457,6 +2498,7 @@ pub(crate) async fn begin_turn<E: Executor, P: PermissionHandler>(
     }
     sub.rt.notify.notify_waiters();
 
+    register_prompt(sub, Prompt::Turn(turn_n));
     let fut = match enqueue_prompt(&sub.session, prompt).await {
         Ok(fut) => fut,
         Err(source) => {
@@ -2600,6 +2642,7 @@ pub(crate) async fn steer_turn(
     if let Err(error) = transcript_append(&sub.rt, &record).await {
         warn!(%error, "transcript write failed");
     }
+    register_prompt(sub, Prompt::Steer(steer_id));
     let fut = enqueue_steer(&sub.session, prompt)
         .await
         .map_err(|source| Error::Agent {
@@ -2709,17 +2752,8 @@ pub(crate) async fn steer_resolved<E: Executor, P: PermissionHandler>(
     {
         crate::ratelimit::note_limit(&state, &sub.agent, &hit).await;
     }
-    // Serialize against the target turn's `finish_turn`: it holds
-    // `prompt_send` through its settle, so acquiring it here means the
-    // target's `current` is already cleared — and any untracked traffic
-    // the steer opened lands in the materialization window instead of
-    // being attributed to a turn whose end is still being recorded.
-    // The tee holds every `session/update` that preceded this
-    // resolution on the wire; draining it now materializes the steer's
-    // own turn (`steer_owner`) before `mine` is decided, rather than
-    // racing `drive_events`' or the flusher's lag.
-    let wire = sub.rt.prompt_send.clone().lock_owned().await;
-    flush_teed(&sub.rt).await;
+    let prompt = Prompt::Steer(steer_id);
+    let wire = response_slot(&sub.rt, prompt).await;
     let (mine, kick, turn_n) = {
         let mut inner = sub.rt.inner.lock().expect("inner poisoned");
         inner.steer_pending.retain(|steer| steer.id != steer_id);
@@ -2770,16 +2804,13 @@ pub(crate) async fn steer_resolved<E: Executor, P: PermissionHandler>(
         (mine, prompt, turn_n)
     };
     if mine {
-        // `finish_turn` takes `prompt_send` itself; releasing it first is
-        // safe — the materialized `current` keeps the prompt slot closed
-        // to any `send` that lands in the gap.
-        drop(wire);
         let record = steer_end_record(steer_id, turn_n, &outcome);
-        finish_turn(state, sub, turn_n, outcome).await;
+        finish_turn(state, sub, turn_n, outcome, prompt, wire).await;
         if let Err(error) = transcript_append(&sub.rt, &record).await {
             warn!(%error, "transcript write failed");
         }
     } else {
+        advance_response(&sub.rt, prompt, None);
         // The resolution is also the event the handover watcher needs: a
         // steer that resolves after its turn settled was the last
         // in-flight work keeping the session on a superseded daemon —
@@ -3012,7 +3043,16 @@ async fn turn_task<E: Executor, P: PermissionHandler>(
     sub: Arc<Subagent>,
 ) {
     let outcome = settle_outcome(prompt.await);
-    finish_turn(state, &sub, turn_n, outcome).await;
+    let key = Prompt::Turn(turn_n);
+    finish_turn(
+        state,
+        &sub,
+        turn_n,
+        outcome,
+        key,
+        response_slot(&sub.rt, key).await,
+    )
+    .await;
 }
 
 /// Spawn the queued-turn handoff: the wire guard moves into the task so the
@@ -3066,15 +3106,12 @@ async fn finish_turn<E: Executor, P: PermissionHandler>(
     sub: &Arc<Subagent>,
     turn_n: u64,
     outcome: std::result::Result<StopReason, ClientError>,
+    prompt: Prompt,
+    wire: tokio::sync::OwnedMutexGuard<()>,
 ) {
     let rt = &sub.rt;
     let session_id = &sub.session_id;
-    // Mark the end before any await: traffic landing after this turn's
-    // response belongs to the turn that follows it — the materializers
-    // hold it until the settle frees `current` rather than attributing
-    // to this one while its settle is in flight.
-    rt.inner.lock().expect("inner poisoned").ending = Some(turn_n);
-    let wire = rt.prompt_send.clone().lock_owned().await;
+    advance_response(rt, prompt, Some(turn_n));
     // A provider rate limit ends the turn parked, not failed — the
     // session resumes on its own when the quota lifts.
     let hit = outcome.as_ref().err().and_then(crate::ratelimit::parse);
@@ -3227,4 +3264,59 @@ pub fn discover_session_cwd(db: &std::path::Path, session_id: &str) -> Result<Op
     .optional()
     .map(|cwd| cwd.map(PathBuf::from))
     .map_err(|source| Error::io(context(), std::io::Error::other(source)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn serialized_steer_waits_for_target_settlement() {
+        let rt = new_runtime(String::new(), SteerSemantics::Answered);
+        {
+            let mut inner = rt.inner.lock().unwrap();
+            inner.status = Status::Running;
+            inner.current = Some(Turn {
+                n: 1,
+                ..Turn::default()
+            });
+            inner.steer_pending.push_back(Steer { id: 1, target: 1 });
+            inner.queue.push_back("third".into());
+        }
+        let chunk = |text: &str| {
+            TeeItem::Update(serde_json::json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": text}
+            }))
+        };
+        rt.tee.queue.lock().unwrap().extend([
+            chunk("first"),
+            TeeItem::PromptEnd(Prompt::Turn(1)),
+            chunk("second"),
+            TeeItem::PromptEnd(Prompt::Steer(1)),
+        ]);
+        // Both replies arrived before the task driving turn 1 was polled.
+        flush_teed(&rt).await;
+        let later = response_slot(&rt, Prompt::Steer(1));
+        tokio::pin!(later);
+        assert!(
+            futures_lite::future::poll_once(later.as_mut())
+                .await
+                .is_none()
+        );
+        let wire = response_slot(&rt, Prompt::Turn(1)).await;
+        advance_response(&rt, Prompt::Turn(1), Some(1));
+        assert!(settle_turn(&rt, StopReason::EndTurn, false).0.is_none());
+        drop(wire);
+        rt.notify.notify_waiters();
+        let _wire = tokio::time::timeout(Duration::from_secs(1), later)
+            .await
+            .unwrap();
+        let inner = rt.inner.lock().unwrap();
+        assert_eq!(inner.turns[0].reply, "first");
+        let second = inner.current.as_ref().unwrap();
+        assert_eq!(second.n, 2);
+        assert_eq!(second.reply, "second");
+        assert_eq!(inner.steer_owner, Some(1));
+    }
 }

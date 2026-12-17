@@ -7,20 +7,18 @@ use std::sync::Arc;
 
 use aither_acp::client::{FsHandler, PermissionHandler, V1Terminal};
 use aither_acp::rpc::RpcError;
-use aither_acp::state::{MessageKind, SessionEvent};
+use aither_acp::state::SessionEvent;
 use aither_acp::wire::v1;
 use aither_acp::{
     ClientSession, PermissionOutcome, PermissionRequest,
-    domain::{CancelledOutcome, Open, Plan, SelectedOutcome, ToolCall},
+    domain::{CancelledOutcome, SelectedOutcome},
 };
 use tokio::sync::oneshot;
 
 use crate::config::{FileAccess, PermissionPolicy};
 use crate::permission::PermissionRequest as SubPermissionRequest;
 use crate::services::{ServiceCall, ServiceCalls};
-use crate::state::{
-    Inner, Status, SubRuntime, ToolCallSummary, Turn, oldest_steer, terminal_status,
-};
+use crate::state::SubRuntime;
 use crate::terminal::Terminal;
 
 /// Answers `session/request_permission` through the host's services.
@@ -244,75 +242,12 @@ impl SubTerminals {
     }
 }
 
-/// Whether an event signals agent turn activity — the materialization
-/// triggers for a steered prompt's turn. Session-state events (config,
-/// commands, info, usage, replay) do not count: they arrive outside
-/// turns too.
-const fn turn_activity(event: &SessionEvent) -> bool {
-    matches!(
-        event,
-        SessionEvent::MessageDelta { .. }
-            | SessionEvent::ToolCall(_)
-            | SessionEvent::Plan { .. }
-            | SessionEvent::TerminalUpsert(_)
-            | SessionEvent::TerminalOutput { .. }
-            | SessionEvent::Subagent(_)
-    )
-}
-
-/// Drive a session's event stream into the turn state: materialize a
-/// `current` turn when an untracked update arrives (a steered prompt
-/// running as a turn of its own), then apply the event's data.
-///
-/// Runs until the event stream ends (connection or session gone).
+/// Only session-wide state comes from the broadcast. Turn data is folded
+/// in wire order, before a prompt response can settle its turn.
 pub(crate) async fn drive_events(session: ClientSession, rt: Arc<SubRuntime>) {
     use futures_lite::StreamExt;
     let mut events = session.subscribe();
-    // This stream's own position: the last `TurnEnded` it consumed. Only
-    // events after it can open a steered turn — the tee's wire boundary
-    // (`inner.turn_ended`) races ahead, so `drive_events` tracks its own.
-    let mut seen_end: Option<u64> = None;
     while let Some(event) = events.next().await {
-        if turn_activity(&event) {
-            // Untracked traffic means the agent is running a turn we did
-            // not open: a steered prompt that landed after its target
-            // ended. Only traffic that postdates that turn's own end can
-            // open one — the broadcast reports `TurnEnded` before a next
-            // turn's updates arrive, so an event still queued behind it
-            // (a v1-synthesized state event, say) belongs to the settled
-            // turn. While the settle holds `current`, the steered turn
-            // stages into `next_turn`.
-            let mut inner = rt.inner.lock().expect("inner poisoned");
-            let post_end = inner
-                .current
-                .as_ref()
-                .is_some_and(|turn| seen_end == Some(turn.n))
-                || (inner.current.is_none()
-                    && seen_end.is_some()
-                    && seen_end == inner.turns.last().map(|turn| turn.n));
-            if post_end && let Some(owner) = oldest_steer(&inner) {
-                let staged = Turn {
-                    n: inner.turn_offset
-                        + inner.turns.len() as u64
-                        + 1
-                        + u64::from(inner.current.is_some()),
-                    started_at: Some(jiff::Timestamp::now()),
-                    ..Turn::default()
-                };
-                inner.pending_turn_start = None;
-                inner.steer_owner = Some(owner);
-                if inner.current.is_none() {
-                    inner.current = Some(staged);
-                    inner.status = Status::Running;
-                } else if inner.next_turn.is_none() {
-                    inner.next_turn = Some(staged);
-                }
-                drop(inner);
-                rt.notify.notify_waiters();
-            } else {
-                drop(inner);
-            }
-        }
         let mut inner = rt.inner.lock().expect("inner poisoned");
         // Mode and config updates are agent-reported session state, not
         // turn data: they apply even when no turn is open (e.g. during the
@@ -326,90 +261,8 @@ pub(crate) async fn drive_events(session: ClientSession, rt: Arc<SubRuntime>) {
                     .config_options
                     .clone_from(&session.state().config_options);
             }
-            // The broadcast's own end marker: untracked traffic after it
-            // belongs to a next turn, traffic queued behind it still to
-            // the settled one — the steer-turn materialization gates on
-            // it, not just on `current` being free.
-            SessionEvent::TurnEnded { .. } => {
-                seen_end = inner
-                    .current
-                    .as_ref()
-                    .or_else(|| inner.turns.last())
-                    .map(|turn| turn.n);
-            }
             _ => {}
         }
-        // A chunk arriving just behind the turn's end still belongs to
-        // that turn — and one staged past it (`next_turn`) belongs to the
-        // steered turn it opens: `finish_turn` may clear `current` before
-        // this task drains events that preceded the end on the wire.
-        let Inner {
-            next_turn,
-            current,
-            turns,
-            ..
-        } = &mut *inner;
-        let turn = next_turn
-            .as_mut()
-            .or(current.as_mut())
-            .or_else(|| turns.last_mut());
-        let Some(turn) = turn else {
-            continue;
-        };
-        match event {
-            SessionEvent::MessageDelta {
-                kind: MessageKind::Agent,
-                text: Some(text),
-                ..
-            } => turn.reply.push_str(&text),
-            SessionEvent::ToolCall(call) => note_tool_call(turn, call),
-            SessionEvent::Plan { plan, .. } => {
-                let Plan::Items(items) = plan;
-                turn.plan = items.entries;
-            }
-            SessionEvent::ModeChanged(mode) => {
-                turn.mode = Some(mode.as_str().to_string());
-            }
-            _ => {}
-        }
-        drop(inner);
-    }
-}
-
-/// Record a `tool_call_update`/`tool_call_content_chunk` event: upsert
-/// the call's summary from the materialized snapshot, stamping
-/// `ended_at` when a terminal status first shows.
-pub(crate) fn note_tool_call(turn: &mut Turn, call: ToolCall) {
-    let seen = jiff::Timestamp::now();
-    let id = call.tool_call_id.as_str().to_string();
-    turn.latest_tool_call = Some(id.clone());
-    let status = call.status.and_then(Open::into_known);
-    let entry = turn
-        .tool_calls
-        .entry(id.clone())
-        .or_insert_with(|| ToolCallSummary {
-            id,
-            title: String::new(),
-            kind: None,
-            status: None,
-            locations: Vec::new(),
-            started_at: seen,
-            ended_at: None,
-        });
-    if let Some(status) = status {
-        entry.status = Some(status);
-        if terminal_status(status) && entry.ended_at.is_none() {
-            entry.ended_at = Some(seen);
-        }
-    }
-    if !call.title.is_empty() {
-        entry.title = call.title;
-    }
-    if let Some(kind) = call.kind {
-        entry.kind = kind.into_known();
-    }
-    if !call.locations.is_empty() {
-        entry.locations = call.locations;
     }
 }
 
