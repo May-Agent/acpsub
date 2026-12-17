@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use aither_acp::StopReason;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
@@ -17,7 +18,7 @@ static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// One registered session: everything needed to resume it, keyed in the
 /// registry by its ACP session id.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct RegistryEntry {
     /// Agent config key that owns the session.
     pub agent: String,
@@ -28,9 +29,99 @@ pub struct RegistryEntry {
     /// RFC 3339 timestamp of the last completed turn, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_turn: Option<String>,
+    /// RFC 3339 timestamp of when the in-flight turn started, if any. The
+    /// base `wait`/`wait_any`'s `expect_secs` is measured from, so a
+    /// re-issued wait can never extend the budget.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_started: Option<String>,
     /// Number of completed turns.
     #[serde(default)]
     pub turns: u64,
+    /// The `model` the session was launched with — a `session/load`
+    /// resume passes it back so the restored session looks the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// The `mode` the session was launched with, for a `session/load`
+    /// resume.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    /// The session is parked by its provider's rate limit until
+    /// `resume_at`: persisted so a daemon restart keeps the resume
+    /// schedule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limited: Option<RateLimited>,
+    /// Marked by a handing-over daemon: the next daemon re-adopts the session
+    /// with `session/load` before accepting clients.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume: Option<Resume>,
+}
+
+/// The resume mark a handing-over daemon leaves on a live session's registry
+/// entry.
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct Resume {
+    /// `send`-queued prompts the handing-over daemon did not run — accepted sends
+    /// still run, so they ride the restart into the next daemon, which
+    /// replays them into the session's queue after `session/load`.
+    pub queued: Vec<String>,
+    /// The last resume attempt's error, when the load failed: kept so
+    /// `list`/`status` surface why the session did not come back and the
+    /// next restart knows to retry it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed: Option<String>,
+    /// How the session's last turn ended in the handing-over daemon: the
+    /// next daemon reports it after `session/load` instead of a fresh
+    /// `idle`, so a `wait` that lands after the handoff still sees the
+    /// turn it asked about end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_turn: Option<LastTurn>,
+}
+
+/// How a session's last turn ended, carried across a handoff.
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum LastTurn {
+    /// The turn finished with the agent's stop reason.
+    Done {
+        /// The agent's stop reason, in its ACP wire form.
+        #[schemars(with = "String")]
+        stop_reason: StopReason,
+    },
+    /// The turn was cancelled.
+    Cancelled,
+    /// The turn errored; the session takes another prompt.
+    Failed {
+        /// The error the turn ended with.
+        reason: String,
+    },
+}
+
+/// A session parked by its provider's rate limit.
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct RateLimited {
+    /// RFC 3339 timestamp the provider named for the reset.
+    pub resume_at: String,
+    /// The provider's own message — the parked reason.
+    pub reason: String,
+    /// What the resume sends first.
+    pub plan: ResumePlan,
+    /// The session's send-queue at park time — a parked session's queue
+    /// lives here so a dead agent process cannot take it: a
+    /// `session/load` resume replays it, `continue`'s behind the
+    /// continuation and `queue`'s as the turns themselves.
+    pub queued: Vec<String>,
+}
+
+/// What a parked session's resume sends first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ResumePlan {
+    /// A turn was interrupted by the limit: the resume sends the
+    /// continuation prompt.
+    Continue,
+    /// No turn was interrupted — the session parked before its turn
+    /// started: the resume runs the first queued prompt.
+    Queue,
 }
 
 /// The session id → entry map backed by `registry.json`.
@@ -103,6 +194,11 @@ impl Registry {
         self.entries.iter()
     }
 
+    /// Iterate over entries mutably, by session id.
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = (&String, &mut RegistryEntry)> {
+        self.entries.iter_mut()
+    }
+
     /// Serialize the registry for persistence.
     ///
     /// # Errors
@@ -161,7 +257,12 @@ mod tests {
                 cwd: PathBuf::from("/tmp"),
                 created: "2026-09-10T00:00:00Z".to_string(),
                 last_turn: None,
+                turn_started: None,
                 turns: 2,
+                model: None,
+                mode: None,
+                rate_limited: None,
+                resume: None,
             },
         );
         let snapshot = registry.snapshot().expect("snapshot");
@@ -206,7 +307,12 @@ mod tests {
                 cwd: PathBuf::from("/tmp"),
                 created: "t".to_string(),
                 last_turn: Some("t2".to_string()),
+                turn_started: None,
                 turns: 1,
+                model: None,
+                mode: None,
+                rate_limited: None,
+                resume: None,
             },
         );
         persist(&path, registry.snapshot().expect("snapshot"))

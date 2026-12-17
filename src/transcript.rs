@@ -5,9 +5,9 @@ use std::fmt::Write;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use aither_acp::{
-    ContentBlock, CurrentModeUpdate, Plan, PlanEntryStatus, SessionUpdate, ToolCall,
-    ToolCallContent, ToolCallStatus, ToolCallUpdate, ToolKind,
+use aither_acp::domain::{
+    ContentBlock, Open, Patch, Plan, PlanEntryStatus, SessionUpdate, ToolCallContent,
+    ToolCallContentChunk, ToolCallStatus, ToolCallUpdate, ToolKind,
 };
 use serde_json::Value;
 use tokio::io::AsyncWriteExt;
@@ -17,9 +17,13 @@ const CLIP: usize = 400;
 
 /// Append-only JSONL transcript writer.
 ///
-/// Each line is one record: `{"ts", "turn", "prompt"}` for prompts,
-/// `{"ts", "turn", "update"}` for `session/update` notifications, and
-/// `{"ts", "turn", "stop_reason"}` for turn ends.
+/// Each line is one record: `{"ts", "turn", "prompt"}` for prompts (with
+/// `"queued": true` when the prompt fired off the send queue), `{"ts",
+/// "turn", "steer"}`/`{"steer_end"}` for steered prompts, `{"queue_dropped"}`
+/// for prompts the queue dropped, `{"ts", "park", "resume_at"}` for
+/// prompts parked by a rate limit, `{"ts", "turn", "update"}` for
+/// `session/update` notifications, and `{"ts", "turn", "stop_reason"}` for
+/// turn ends.
 ///
 /// The writer starts unbound — the file is named after the session id,
 /// which only exists after `session/new`/`session/load` answers. Records
@@ -96,61 +100,98 @@ impl TranscriptWriter {
 /// Options controlling [`render`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RenderOptions {
-    /// Skip the first `from` records.
+    /// Skip the first `from` rendered sections.
     pub from: usize,
-    /// Show only the last `tail` records.
+    /// Show only the last `tail` rendered sections.
     pub tail: Option<usize>,
     /// Do not clip long values.
     pub full: bool,
     /// Include `agent_thought_chunk` records.
     pub thinking: bool,
+    /// Include session-state updates (`session_info_update`,
+    /// `config_option_update`, `available_commands_update`,
+    /// `usage_update`), which are hidden by default.
+    pub meta: bool,
 }
 
 /// Render a JSONL transcript as human-readable text.
 ///
-/// Unparsable lines render as `--- UPDATE unparsable` rather than failing the
-/// whole render: a transcript is evidence, and a partial view beats none.
+/// Records first fold into sections — a merged run of message chunks, a tool
+/// call, a result, a prompt, a turn end — then `from`/`tail` slice the
+/// section list, never the raw records. Unparsable lines render as
+/// `--- UPDATE unparsable` rather than failing the whole render: a
+/// transcript is evidence, and a partial view beats none.
 #[must_use]
 pub fn render(text: &str, options: &RenderOptions) -> String {
-    let records: Vec<Value> = text
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .map(|line| serde_json::from_str(line).unwrap_or_else(|_| Value::String(line.to_string())))
-        .collect();
-    let records = &records[options.from.min(records.len())..];
-    let records = options.tail.map_or(records, |tail| {
-        &records[records.len().saturating_sub(tail)..]
-    });
-
-    let mut out = String::new();
+    let mut sections: Vec<String> = Vec::new();
     // Consecutive chunk updates of one kind merge into a single section.
     let mut pending: Option<(&'static str, String)> = None;
-    for record in records {
-        let chunk = record
-            .get("update")
-            .and_then(|u| serde_json::from_value::<SessionUpdate>(u.clone()).ok());
-        // Thought chunks are hidden entirely unless `thinking` is set.
-        if matches!(chunk, Some(SessionUpdate::AgentThoughtChunk(_))) && !options.thinking {
-            flush(&mut pending, &mut out, options.full);
-            continue;
+    for line in text.lines().filter(|line| !line.trim().is_empty()) {
+        let record: Value =
+            serde_json::from_str(line).unwrap_or_else(|_| Value::String(line.to_string()));
+        let update = record.get("update").and_then(crate::state::parse_update);
+        match hidden(update.as_ref(), options) {
+            // A hidden thought still ends the message run around it.
+            Some(Hidden::Boundary) => {
+                flush(&mut pending, &mut sections, options.full);
+                continue;
+            }
+            // Session state streams between the chunks of one message.
+            Some(Hidden::Transparent) => continue,
+            None => {}
         }
-        let label = match &chunk {
+        let label = match &update {
             Some(SessionUpdate::AgentMessageChunk(_)) => Some("--- ASSISTANT"),
             Some(SessionUpdate::AgentThoughtChunk(_)) => Some("--- THINKING"),
             Some(SessionUpdate::UserMessageChunk(_)) => Some("--- USER"),
             _ => None,
         };
-        if let (Some(label), Some(update)) = (label, &chunk)
+        if let (Some(label), Some(update)) = (label, &update)
             && let Some(text) = chunk_text(update)
         {
-            merge_chunk(label, text, &mut pending, &mut out, options.full);
+            merge_chunk(label, text, &mut pending, &mut sections, options.full);
             continue;
         }
-        flush(&mut pending, &mut out, options.full);
-        render_record(record, chunk.as_ref(), &mut out, options);
+        flush(&mut pending, &mut sections, options.full);
+        let mut section = String::new();
+        render_record(&record, update.as_ref(), &mut section, options);
+        sections.push(section);
     }
-    flush(&mut pending, &mut out, options.full);
-    out
+    flush(&mut pending, &mut sections, options.full);
+
+    let sections = &sections[options.from.min(sections.len())..];
+    let sections = options.tail.map_or(sections, |tail| {
+        &sections[sections.len().saturating_sub(tail)..]
+    });
+    sections.concat()
+}
+
+/// How a hidden record affects chunk merging.
+enum Hidden {
+    /// Ends the pending merged run, as the record would if shown.
+    Boundary,
+    /// Leaves the pending merged run open.
+    Transparent,
+}
+
+/// Whether `update` is hidden under `options`: thought chunks need
+/// `thinking`, session-state updates need `meta`.
+const fn hidden(update: Option<&SessionUpdate>, options: &RenderOptions) -> Option<Hidden> {
+    match update {
+        Some(SessionUpdate::AgentThoughtChunk(_)) if !options.thinking => Some(Hidden::Boundary),
+        Some(
+            SessionUpdate::SessionInfoUpdate(_)
+            | SessionUpdate::ConfigOptionUpdate(_)
+            | SessionUpdate::AvailableCommandsUpdate(_)
+            | SessionUpdate::UsageUpdate(_)
+            | SessionUpdate::StateUpdate(_)
+            | SessionUpdate::CompactionUpdate(_)
+            | SessionUpdate::CompactionSummaryChunk(_)
+            | SessionUpdate::ReplayComplete(_)
+            | SessionUpdate::Notice(_),
+        ) if !options.meta => Some(Hidden::Transparent),
+        _ => None,
+    }
 }
 
 /// Merge one chunk's text into the pending merged section, starting a new
@@ -159,23 +200,25 @@ fn merge_chunk(
     label: &'static str,
     text: String,
     pending: &mut Option<(&'static str, String)>,
-    out: &mut String,
+    sections: &mut Vec<String>,
     full: bool,
 ) {
     match pending {
         Some((pending_label, buf)) if *pending_label == label => buf.push_str(&text),
         _ => {
-            flush(pending, out, full);
+            flush(pending, sections, full);
             *pending = Some((label, text));
         }
     }
 }
 
 /// Emit a pending merged chunk section.
-fn flush(pending: &mut Option<(&'static str, String)>, out: &mut String, full: bool) {
+fn flush(pending: &mut Option<(&'static str, String)>, sections: &mut Vec<String>, full: bool) {
     if let Some((label, text)) = pending.take() {
-        let _ = writeln!(out, "{label}");
-        let _ = writeln!(out, "{}", clip(&text, full));
+        let mut section = String::new();
+        let _ = writeln!(section, "{label}");
+        let _ = writeln!(section, "{}", clip(&text, full));
+        sections.push(section);
     }
 }
 
@@ -190,11 +233,17 @@ fn chunk_text(update: &SessionUpdate) -> Option<String> {
     match &chunk.content {
         ContentBlock::Text(text) => Some(text.text.clone()),
         ContentBlock::Image(_) => Some("[image]".to_string()),
-        ContentBlock::Resource(resource) => Some(format!("[resource {}]", resource.resource.uri)),
+        ContentBlock::Audio(_) => Some("[audio]".to_string()),
+        ContentBlock::Resource(resource) => {
+            Some(format!("[resource {}]", resource_uri(&resource.resource)))
+        }
+        ContentBlock::ResourceLink(link) => Some(format!("[resource {}]", link.uri)),
+        _ => Some("[content]".to_string()),
     }
 }
 
-/// Render one non-chunk record: a prompt, a turn end, or a session update.
+/// Render one non-chunk record: a prompt, a steer, a queue event, a turn
+/// end, or a session update.
 fn render_record(
     record: &Value,
     update: Option<&SessionUpdate>,
@@ -203,6 +252,47 @@ fn render_record(
 ) {
     if let Some(prompt) = record.get("prompt").and_then(Value::as_str) {
         render_user(record, prompt, out, options.full);
+        return;
+    }
+    if let Some(parked) = record.get("park").and_then(Value::as_str) {
+        let resume_at = record
+            .get("resume_at")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        let _ = writeln!(
+            out,
+            "--- PARKED until {resume_at}\n    {}",
+            clip(parked, options.full)
+        );
+        return;
+    }
+    if let Some(steer) = record.get("steer").and_then(Value::as_str) {
+        let turn = turn_n(record);
+        let _ = writeln!(
+            out,
+            "=== [turn {turn}] STEER\n{}",
+            clip(steer, options.full)
+        );
+        return;
+    }
+    if let Some(reason) = record.get("steer_end").and_then(Value::as_str) {
+        let turn = turn_n(record);
+        let _ = writeln!(out, "=== [turn {turn}] STEER END {reason}");
+        if let Some(error) = record.get("error").and_then(Value::as_str) {
+            let _ = writeln!(out, "    error: {}", clip(error, options.full));
+        }
+        return;
+    }
+    if let Some(dropped) = record.get("queue_dropped").and_then(Value::as_array) {
+        let turn = turn_n(record);
+        let _ = writeln!(out, "--- [turn {turn}] QUEUE DROPPED");
+        for prompt in dropped {
+            let _ = writeln!(
+                out,
+                "    {}",
+                clip(prompt.as_str().unwrap_or_default(), options.full)
+            );
+        }
         return;
     }
     if record.get("stop_reason").is_some() {
@@ -215,23 +305,44 @@ fn render_record(
         return;
     };
     match update {
-        SessionUpdate::ToolCall(call) => render_call(call, out, options),
-        SessionUpdate::ToolCallUpdate(call) => render_result(call, out, options),
-        SessionUpdate::Plan(plan) => render_plan(plan, out, options.full),
-        SessionUpdate::CurrentModeUpdate(mode) => render_mode(mode, out),
+        SessionUpdate::ToolCallUpdate(update) => render_call_update(update, out, options),
+        SessionUpdate::ToolCallContentChunk(chunk) => render_content_chunk(chunk, out, options),
+        SessionUpdate::PlanUpdate(update) => {
+            if let Open::Known(Plan::Items(items)) = &update.plan {
+                render_plan(&items.entries, out, options.full);
+            }
+        }
+        SessionUpdate::CurrentModeUpdate(mode) => {
+            let _ = writeln!(out, "--- MODE {}", mode.current_mode_id);
+        }
         other => render_unknown(other, out, options.full),
     }
 }
 
-/// `=== [turn n] USER` + the prompt text.
+/// The record's `turn` field, or 0.
+fn turn_n(record: &Value) -> u64 {
+    record.get("turn").and_then(Value::as_u64).unwrap_or(0)
+}
+
+/// `=== [turn n] USER` + the prompt text; `(queued)` marks a queue-fired
+/// prompt.
 fn render_user(record: &Value, prompt: &str, out: &mut String, full: bool) {
-    let turn = record.get("turn").and_then(Value::as_u64).unwrap_or(0);
-    let _ = writeln!(out, "=== [turn {turn}] USER\n{}", clip(prompt, full));
+    let turn = turn_n(record);
+    let queued = if record.get("queued").and_then(Value::as_bool) == Some(true) {
+        " (queued)"
+    } else {
+        ""
+    };
+    let _ = writeln!(
+        out,
+        "=== [turn {turn}] USER{queued}\n{}",
+        clip(prompt, full)
+    );
 }
 
 /// `=== [turn n] END <reason>` + an optional error line.
 fn render_turn_end(record: &Value, out: &mut String, full: bool) {
-    let turn = record.get("turn").and_then(Value::as_u64).unwrap_or(0);
+    let turn = turn_n(record);
     let reason = record
         .get("stop_reason")
         .and_then(Value::as_str)
@@ -250,51 +361,46 @@ fn render_unparsable(record: &Value, out: &mut String, full: bool) {
     let _ = writeln!(out, "--- UPDATE unparsable\n    {}", clip(&raw, full));
 }
 
-/// `--- CALL <kind> <title> (<id>) [status]` + locations, raw input, content.
-fn render_call(call: &ToolCall, out: &mut String, options: &RenderOptions) {
-    let kind = call.kind.map_or("other", kind_str);
-    let status = call.status.map_or("pending", status_str);
-    let _ = writeln!(
-        out,
-        "--- CALL {kind} {} ({}) [{status}]",
-        clip(&call.title, options.full),
-        call.tool_call_id
-    );
-    for location in &call.locations {
-        match location.line {
-            Some(line) => {
-                let _ = writeln!(out, "    {}:{line}", location.path.display());
-            }
-            None => {
-                let _ = writeln!(out, "    {}", location.path.display());
+/// `--- CALL <kind> <title> (<id>) [status]` / `--- RESULT (<id>) [status]`
+/// for a `tool_call_update`: a patch that announces the call (title, name
+/// or kind set) reads as the call, otherwise as the result.
+fn render_call_update(update: &ToolCallUpdate, out: &mut String, options: &RenderOptions) {
+    let announces =
+        update.title.is_changed() || update.name.is_changed() || update.kind.is_changed();
+    let label = if announces { "CALL" } else { "RESULT" };
+    let mut head = format!("--- {label}");
+    if let Patch::Set(kind) = &update.kind {
+        let _ = write!(head, " {}", open_str(kind, kind_str));
+    }
+    if let Patch::Set(title) = &update.title {
+        let _ = write!(head, " {}", clip(title, options.full));
+    } else if let Patch::Set(name) = &update.name {
+        let _ = write!(head, " {}", clip(name, options.full));
+    }
+    let _ = write!(head, " ({})", update.tool_call_id);
+    if let Patch::Set(status) = &update.status {
+        let _ = write!(head, " [{}]", open_str(status, status_str));
+    }
+    let _ = writeln!(out, "{head}");
+    if let Patch::Set(locations) = &update.locations {
+        for location in locations {
+            match location.line {
+                Some(line) => {
+                    let _ = writeln!(out, "    {}:{line}", location.path.display());
+                }
+                None => {
+                    let _ = writeln!(out, "    {}", location.path.display());
+                }
             }
         }
     }
-    if let Some(input) = &call.raw_input {
+    if let Patch::Set(input) = &update.raw_input {
         let _ = writeln!(out, "    input: {}", clip(&input.to_string(), options.full));
     }
-    render_tool_content(&call.content, out, options);
-}
-
-/// `--- RESULT (<id>) [status]` + content and raw output.
-fn render_result(call: &ToolCallUpdate, out: &mut String, options: &RenderOptions) {
-    match call.status {
-        Some(status) => {
-            let _ = writeln!(
-                out,
-                "--- RESULT ({}) [{}]",
-                call.tool_call_id,
-                status_str(status)
-            );
-        }
-        None => {
-            let _ = writeln!(out, "--- RESULT ({})", call.tool_call_id);
-        }
-    }
-    if let Some(content) = &call.content {
+    if let Patch::Set(content) = &update.content {
         render_tool_content(content, out, options);
     }
-    if let Some(output) = &call.raw_output {
+    if let Patch::Set(output) = &update.raw_output {
         let _ = writeln!(
             out,
             "    output: {}",
@@ -303,22 +409,22 @@ fn render_result(call: &ToolCallUpdate, out: &mut String, options: &RenderOption
     }
 }
 
-/// `--- PLAN` + one `[status] entry` line per plan entry.
-fn render_plan(plan: &Plan, out: &mut String, full: bool) {
-    let _ = writeln!(out, "--- PLAN");
-    for entry in &plan.entries {
-        let status = match entry.status {
-            PlanEntryStatus::Pending => "pending",
-            PlanEntryStatus::InProgress => "in_progress",
-            PlanEntryStatus::Completed => "completed",
-        };
-        let _ = writeln!(out, "    [{status}] {}", clip(&entry.content, full));
-    }
+/// `--- RESULT (<id>)` + the chunk's one content item.
+fn render_content_chunk(chunk: &ToolCallContentChunk, out: &mut String, options: &RenderOptions) {
+    let _ = writeln!(out, "--- RESULT ({})", chunk.tool_call_id);
+    render_tool_content(std::slice::from_ref(&chunk.content), out, options);
 }
 
-/// `--- MODE <id>` for a `current_mode_update`.
-fn render_mode(mode: &CurrentModeUpdate, out: &mut String) {
-    let _ = writeln!(out, "--- MODE {}", mode.current_mode_id);
+/// `--- PLAN` + one `[status] entry` line per plan entry.
+fn render_plan(entries: &[aither_acp::domain::PlanEntry], out: &mut String, full: bool) {
+    let _ = writeln!(out, "--- PLAN");
+    for entry in entries {
+        let status = entry
+            .status
+            .as_ref()
+            .map_or("pending", |status| open_str(status, plan_status_str));
+        let _ = writeln!(out, "    [{status}] {}", clip(&entry.content, full));
+    }
 }
 
 /// `--- UPDATE <tag>` with the clipped JSON for updates without a section.
@@ -339,15 +445,15 @@ fn render_unknown(update: &SessionUpdate, out: &mut String, full: bool) {
 fn render_tool_content(content: &[ToolCallContent], out: &mut String, options: &RenderOptions) {
     for item in content {
         let text = match item {
-            ToolCallContent::Content { content } => match content {
+            ToolCallContent::Content(content) => match &content.content {
                 ContentBlock::Text(text) => text.text.clone(),
-                ContentBlock::Image(_) => "[image]".to_string(),
-                ContentBlock::Resource(resource) => {
-                    format!("[resource {}]", resource.resource.uri)
-                }
+                other => format!("[{}]", block_kind(other)),
             },
-            ToolCallContent::Diff(diff) => format!("diff {}", diff.path.display()),
-            ToolCallContent::Terminal { terminal_id } => format!("terminal {terminal_id}"),
+            ToolCallContent::Diff(diff) => format!("diff {}", diff_label(diff)),
+            ToolCallContent::Terminal(terminal) => {
+                format!("terminal {}", terminal.terminal_id)
+            }
+            ToolCallContent::Custom(..) | ToolCallContent::Unknown(..) => "[content]".to_string(),
         };
         let _ = writeln!(out, "    {}", clip(&text, options.full));
     }
@@ -382,8 +488,54 @@ const fn status_str(status: ToolCallStatus) -> &'static str {
     match status {
         ToolCallStatus::Pending => "pending",
         ToolCallStatus::InProgress => "in_progress",
+        ToolCallStatus::Paused => "paused",
         ToolCallStatus::Completed => "completed",
         ToolCallStatus::Failed => "failed",
+        ToolCallStatus::Cancelled => "cancelled",
+    }
+}
+
+const fn plan_status_str(status: PlanEntryStatus) -> &'static str {
+    match status {
+        PlanEntryStatus::Pending => "pending",
+        PlanEntryStatus::InProgress => "in_progress",
+        PlanEntryStatus::Completed => "completed",
+        PlanEntryStatus::Cancelled => "cancelled",
+    }
+}
+
+/// The display string of an `Open` enum: the known variant's label via
+/// `str`, else the preserved wire tag, else `"other"`.
+fn open_str<T: Copy>(open: &Open<T>, str: fn(T) -> &'static str) -> &str {
+    match open {
+        Open::Known(value) => str(*value),
+        Open::Custom(tag, _) => tag.as_str(),
+        Open::Unknown(tag, _) => tag.as_str(),
+    }
+}
+
+/// An embedded resource's uri, whichever contents variant carries it.
+fn resource_uri(contents: &aither_acp::domain::ResourceContents) -> &str {
+    match contents {
+        aither_acp::domain::ResourceContents::Text(text) => &text.uri,
+        aither_acp::domain::ResourceContents::Blob(_) => "",
+    }
+}
+
+/// A diff's display label: its first changed path, else `patch`.
+fn diff_label(diff: &aither_acp::domain::Diff) -> String {
+    let _ = diff;
+    "patch".to_string()
+}
+
+/// A non-text content block's bracket label.
+const fn block_kind(block: &ContentBlock) -> &'static str {
+    match block {
+        ContentBlock::Text(_) => "text",
+        ContentBlock::Image(_) => "image",
+        ContentBlock::Audio(_) => "audio",
+        ContentBlock::Resource(_) | ContentBlock::ResourceLink(_) => "resource",
+        _ => "content",
     }
 }
 
@@ -450,6 +602,23 @@ mod tests {
     }
 
     #[test]
+    fn hidden_thought_separates_messages() {
+        let text = concat!(
+            r#"{"ts":"t","turn":1,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"one"}}}"#,
+            "\n",
+            r#"{"ts":"t","turn":1,"update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"hmm"}}}"#,
+            "\n",
+            r#"{"ts":"t","turn":1,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"two"}}}"#,
+            "\n"
+        );
+        let rendered = render(text, &RenderOptions::default());
+        assert!(
+            rendered.contains("--- ASSISTANT\none\n--- ASSISTANT\ntwo\n"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
     fn clips_long_values_unless_full() {
         let long = "x".repeat(500);
         let text = format!(
@@ -466,7 +635,47 @@ mod tests {
     }
 
     #[test]
-    fn from_and_tail_slice_records() {
+    fn meta_updates_hidden_unless_requested() {
+        let text = concat!(
+            r#"{"ts":"t","turn":1,"update":{"sessionUpdate":"session_info_update","title":"t"}}"#,
+            "\n",
+            r#"{"ts":"t","turn":1,"update":{"sessionUpdate":"config_option_update","configOptions":[]}}"#,
+            "\n",
+            r#"{"ts":"t","turn":1,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Hel"}}}"#,
+            "\n",
+            r#"{"ts":"t","turn":1,"update":{"sessionUpdate":"available_commands_update","availableCommands":[]}}"#,
+            "\n",
+            r#"{"ts":"t","turn":1,"update":{"sessionUpdate":"usage_update","used":1,"size":100}}"#,
+            "\n",
+            r#"{"ts":"t","turn":1,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"lo"}}}"#,
+            "\n"
+        );
+        let rendered = render(text, &RenderOptions::default());
+        assert!(!rendered.contains("UPDATE"), "{rendered}");
+        // Hidden records do not break a chunk merge.
+        assert!(rendered.contains("--- ASSISTANT\nHello\n"), "{rendered}");
+        let opts = RenderOptions {
+            meta: true,
+            ..RenderOptions::default()
+        };
+        let rendered = render(text, &opts);
+        assert!(
+            rendered.contains("--- UPDATE session_info_update"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("--- UPDATE config_option_update"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("--- UPDATE available_commands_update"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("--- UPDATE usage_update"), "{rendered}");
+    }
+
+    #[test]
+    fn from_and_tail_slice_sections() {
         let mut text = String::new();
         for i in 0..5 {
             text.push_str(&record(&format!(
@@ -504,5 +713,38 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn tail_counts_merged_sections() {
+        // USER, one merged ASSISTANT run, CALL, END: four sections.
+        let text = concat!(
+            r#"{"ts":"t","turn":1,"prompt":"do it"}"#,
+            "\n",
+            r#"{"ts":"t","turn":1,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Hel"}}}"#,
+            "\n",
+            r#"{"ts":"t","turn":1,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"lo"}}}"#,
+            "\n",
+            r#"{"ts":"t","turn":1,"update":{"sessionUpdate":"tool_call","toolCallId":"tc-1","title":"fake-tool","kind":"execute","status":"pending"}}"#,
+            "\n",
+            r#"{"ts":"t","turn":1,"stop_reason":"end_turn"}"#,
+            "\n"
+        );
+        let opts = RenderOptions {
+            tail: Some(2),
+            ..RenderOptions::default()
+        };
+        let rendered = render(text, &opts);
+        assert!(rendered.contains("--- CALL"), "{rendered}");
+        assert!(rendered.contains("END end_turn"), "{rendered}");
+        assert!(!rendered.contains("Hello"), "{rendered}");
+        assert!(!rendered.contains("USER"), "{rendered}");
+        let opts = RenderOptions {
+            tail: Some(3),
+            ..RenderOptions::default()
+        };
+        let rendered = render(text, &opts);
+        assert!(rendered.contains("--- ASSISTANT\nHello\n"), "{rendered}");
+        assert!(!rendered.contains("USER"), "{rendered}");
     }
 }

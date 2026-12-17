@@ -2,28 +2,21 @@ name: Release
 
 # Entry points:
 #
-# * `push` to `dev` (any merge): `release-plz release-pr` refreshes the
-#   version-bump pull request — against `dev`, never `main`, because the
-#   PR source gate only lets `dev` into `main`. The bump then rides the
-#   ordinary dev→main merge. release-plz's own `release` leg must NOT run
-#   on dev: it would publish and tag a not-yet-released version straight
-#   off the dev push, ahead of main. Only `release-pr` runs here, as the
-#   release-plz binary — MarcoIeni/release-plz-action always runs both
-#   legs, which is exactly how the unmergeable main-bound bump PRs were
-#   created.
-# * `push` to `main` (a merged dev→main release PR): `release-plz
-#   release` publishes the crate to crates.io over OIDC trusted
-#   publishing, tags `v<version>` and creates the GitHub release — then
-#   the `dist` matrix and `release-assets` chain off the tag it created
-#   in this same run. Chaining inside one workflow is required because a
-#   tag pushed under GITHUB_TOKEN triggers no follow-up workflow.
+# * `push` to `main`: `release-plz release-pr` refreshes the version-bump
+#   pull request, while `release-plz release` publishes any version whose
+#   release pull request has just merged. Publishing authenticates to
+#   crates.io over OIDC trusted publishing, tags `v<version>` and creates
+#   the GitHub release — then the `dist` matrix and `release-assets` chain
+#   off the tag it created in this same run. Chaining inside one workflow
+#   is required because a tag pushed under GITHUB_TOKEN triggers no
+#   follow-up workflow.
 # * `workflow_dispatch` with a `tag` input: re-runs the dist and asset
 #   jobs for an existing release tag — the recovery path for a failed
 #   build leg, and the way to attach binaries to a release cut before
 #   this pipeline existed.
 on:
   push:
-    branches: [dev, main]
+    branches: [main]
   workflow_dispatch:
     inputs:
       tag:
@@ -37,14 +30,17 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   DIST_VERSION: 0.30.2
+  # release-plz publishes no checksum file; this is GitHub's recorded asset digest.
+  RELEASE_PLZ_VERSION: 0.4.2
+  RELEASE_PLZ_SHA256: bd7c3adc1a4ed3831e6bfde51b92b168f32ab6d15cd210ed88044e7f858f0cae
 
 jobs:
   release-pr:
     name: Refresh the release pull request
     runs-on: ubuntu-latest
-    if: github.event_name == 'push' && github.ref == 'refs/heads/dev'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     concurrency:
-      group: release-plz-dev
+      group: release-plz-main
       cancel-in-progress: false
     permissions:
       contents: write
@@ -52,13 +48,23 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: dev
+          ref: main
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
-      - name: Install release-plz
-        uses: taiki-e/install-action@v2
-        with:
-          tool: release-plz
+      # The gnu build, not install-action's musl one: musl misreports the main-thread stack and pest >= 2.9.3's stack guard then fails every changelog template (lexoliu/acpsub#109).
+      - &install-release-plz
+        name: Install release-plz
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          asset="release-plz-x86_64-unknown-linux-gnu.tar.gz"
+          dir="$RUNNER_TEMP/release-plz"
+          mkdir -p "$dir"
+          gh release download "release-plz-v${RELEASE_PLZ_VERSION}" -R release-plz/release-plz -p "$asset" -D "$dir"
+          echo "${RELEASE_PLZ_SHA256}  $dir/$asset" | sha256sum -c -
+          tar xzf "$dir/$asset" -C "$dir"
+          echo "$dir" >> "$GITHUB_PATH"
       - uses: release-plz/git-config@v0.1.2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -92,10 +98,7 @@ jobs:
       # CARGO_REGISTRY_TOKEN secret is needed.
       - uses: rust-lang/crates-io-auth-action@v1
         id: crates-io-auth
-      - name: Install release-plz
-        uses: taiki-e/install-action@v2
-        with:
-          tool: release-plz
+      - *install-release-plz
       - uses: release-plz/git-config@v0.1.2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -135,6 +138,8 @@ jobs:
     if: always() && (github.event_name == 'workflow_dispatch' || needs.release.outputs.tag != '')
     permissions:
       contents: read
+      attestations: write
+      id-token: write
     env:
       TAG: ${{ needs.release.outputs.tag || inputs.tag }}
     strategy:
@@ -145,8 +150,6 @@ jobs:
             os: ubuntu-latest
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-24.04-arm
-          - target: x86_64-apple-darwin
-            os: macos-latest
           - target: aarch64-apple-darwin
             os: macos-latest
           - target: x86_64-pc-windows-msvc
@@ -175,6 +178,14 @@ jobs:
             --artifacts=local \
             --target "${{ matrix.target }}"
 
+      - name: Attest build provenance
+        uses: actions/attest@v4
+        with:
+          subject-path: |
+            target/distrib/*${{ matrix.target }}*.tar.xz
+            target/distrib/*${{ matrix.target }}*.zip
+            target/distrib/*${{ matrix.target }}*.sha256
+
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
@@ -194,6 +205,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      attestations: write
+      id-token: write
     env:
       TAG: ${{ needs.release.outputs.tag || inputs.tag }}
     steps:
@@ -215,6 +228,14 @@ jobs:
 
       - name: Build global release artifacts
         run: dist build --tag "${{ env.TAG }}" --artifacts=global
+
+      - name: Attest build provenance
+        uses: actions/attest@v4
+        with:
+          subject-path: |
+            target/distrib/*.sh
+            target/distrib/*.ps1
+            target/distrib/sha256.sum
 
       # The patterns must not overlap. `*.tar.*` would also match every
       # `…tar.xz.sha256` that `*.sha256` matches again, listing each checksum

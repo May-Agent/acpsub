@@ -2,15 +2,18 @@
 //! agent-to-client requests.
 
 use std::collections::HashMap;
-use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use aither_acp::{
+use aither_acp::rpc::RpcError;
+use aither_acp::wire::v1::{
     TerminalCreateParams, TerminalCreateResult, TerminalExitStatus, TerminalOutputResult,
 };
-use aither_mcp::protocol::JsonRpcError;
-use tokio::io::AsyncReadExt;
+use futures_lite::io::AsyncReadExt;
+
+use futures_lite::io::AsyncRead;
+
+use crate::executor::{Executor, ProcessHandle, SpawnSpec, TerminalProcess};
 
 /// Output retained when `output_byte_limit` is unset: 1 MiB.
 const DEFAULT_OUTPUT_LIMIT: usize = 1 << 20;
@@ -47,12 +50,19 @@ impl Tail {
 /// One spawned terminal process.
 #[derive(Debug)]
 pub struct Terminal {
-    /// The child; `None` once reaped by `wait_for_exit`/`kill`.
-    child: tokio::sync::Mutex<Option<tokio::process::Child>>,
+    /// Kills the process tree and waits for its exit.
+    control: ProcessHandle,
     /// Merged stdout+stderr tail, bounded by `output_byte_limit`.
     output: Mutex<Tail>,
     /// Exit status once the process has exited.
     status: Mutex<Option<TerminalExitStatus>>,
+}
+
+impl Drop for Terminal {
+    /// Kill the whole tree so descendants the leader orphaned die with it.
+    fn drop(&mut self) {
+        self.control.kill();
+    }
 }
 
 impl Terminal {
@@ -92,7 +102,7 @@ impl Terminal {
     /// # Panics
     ///
     /// Panics if the status mutex is poisoned.
-    pub async fn wait_for_exit(&self) -> Result<TerminalExitStatus, JsonRpcError> {
+    pub async fn wait_for_exit(&self) -> Result<TerminalExitStatus, RpcError> {
         let status = self
             .status
             .lock()
@@ -101,43 +111,24 @@ impl Terminal {
         if let Some(status) = status {
             return Ok(status);
         }
-        let mut guard = self.child.lock().await;
-        let Some(child) = guard.as_mut() else {
-            return Err(JsonRpcError::internal_error(
-                "terminal vanished before exit status was recorded",
-            ));
-        };
-        let status = exit_status(child.wait().await.map_err(|source| {
-            JsonRpcError::internal_error(format!("cannot wait for terminal: {source}"))
+        let status = exit_status(self.control.wait().await.map_err(|source| {
+            RpcError::internal_error(format!("cannot wait for terminal: {source}"))
         })?);
-        *guard = None;
-        drop(guard);
         *self.status.lock().expect("terminal status poisoned") = Some(status.clone());
         Ok(status)
     }
 
-    /// SIGKILL the process, for `terminal/kill`. Succeeds on an already-dead
-    /// terminal.
-    ///
-    /// # Errors
-    ///
-    /// Returns an internal error if the kill signal fails.
-    pub async fn kill(&self) -> Result<(), JsonRpcError> {
-        let mut guard = self.child.lock().await;
-        if let Some(child) = guard.as_mut() {
-            child.start_kill().map_err(|source| {
-                JsonRpcError::internal_error(format!("cannot kill terminal: {source}"))
-            })?;
-        }
-        drop(guard);
-        Ok(())
+    /// SIGKILL the process tree, for `terminal/kill`. Succeeds on an
+    /// already-dead terminal.
+    pub fn kill(&self) {
+        self.control.kill();
     }
 }
 
 /// A pump appending one pipe's bytes into the terminal's tail buffer.
 ///
 /// Dropping the future is safe: whatever was already read stays recorded.
-fn pump(mut pipe: impl tokio::io::AsyncRead + Unpin + Send + 'static, terminal: Arc<Terminal>) {
+fn pump(mut pipe: impl AsyncRead + Send + Unpin + 'static, terminal: Arc<Terminal>) {
     tokio::spawn(async move {
         let mut buf = [0u8; 8192];
         loop {
@@ -151,16 +142,6 @@ fn pump(mut pipe: impl tokio::io::AsyncRead + Unpin + Send + 'static, terminal: 
             }
         }
     });
-}
-
-/// Register the pumps for a fresh child; call before storing it.
-fn tee_pipes(child: &mut tokio::process::Child, terminal: &Arc<Terminal>) {
-    if let Some(stdout) = child.stdout.take() {
-        pump(stdout, terminal.clone());
-    }
-    if let Some(stderr) = child.stderr.take() {
-        pump(stderr, terminal.clone());
-    }
 }
 
 /// Convert a process exit into the wire shape.
@@ -183,45 +164,50 @@ fn exit_status(status: std::process::ExitStatus) -> TerminalExitStatus {
 /// pumps, registration under a fresh `term-N` id.
 ///
 /// `cwd` is the session working directory used when the params carry none.
+/// The process is started through `executor`.
 ///
 /// # Errors
 ///
 /// Returns an internal error if the command cannot be spawned.
-pub async fn create(
+pub async fn create<E: Executor>(
     terminals: &Terminals,
     next_id: &AtomicU64,
     params: TerminalCreateParams,
     cwd: &std::path::Path,
-) -> Result<TerminalCreateResult, JsonRpcError> {
+    executor: &E,
+) -> Result<TerminalCreateResult, RpcError> {
     // With no `args`, `command` is a shell command line (agents like `devin
     // acp` send e.g. "cd /repo && cargo test"), so run it through a shell.
     // With `args`, `command` is the executable per the ACP wire contract.
-    let mut command = if params.args.is_empty() {
-        let mut shell = tokio::process::Command::new("bash");
-        shell.arg("-c").arg(&params.command);
-        shell
+    let (program, args) = if params.args.is_empty() {
+        (
+            "bash".to_string(),
+            vec!["-c".to_string(), params.command.clone()],
+        )
     } else {
-        let mut direct = tokio::process::Command::new(&params.command);
-        direct.args(&params.args);
-        direct
+        (params.command.clone(), params.args.clone())
     };
-    command
-        .envs(
-            params
+    let TerminalProcess {
+        stdout,
+        stderr,
+        control,
+    } = executor
+        .spawn_terminal(SpawnSpec {
+            program,
+            args,
+            env: params
                 .env
                 .iter()
-                .map(|var| (var.name.clone(), var.value.clone())),
-        )
-        .current_dir(params.cwd.clone().unwrap_or_else(|| cwd.to_path_buf()))
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    let mut child = command.spawn().map_err(|source| {
-        JsonRpcError::internal_error(format!("cannot spawn '{}': {source}", params.command))
-    })?;
+                .map(|var| (var.name.clone(), var.value.clone()))
+                .collect(),
+            cwd: params.cwd.clone().unwrap_or_else(|| cwd.to_path_buf()),
+        })
+        .await
+        .map_err(|source| {
+            RpcError::internal_error(format!("cannot spawn '{}': {source}", params.command))
+        })?;
     let terminal = Arc::new(Terminal {
-        child: tokio::sync::Mutex::new(None),
+        control: ProcessHandle::supervise(control),
         output: Mutex::new(Tail {
             data: Vec::new(),
             cap: params
@@ -233,8 +219,8 @@ pub async fn create(
         }),
         status: Mutex::new(None),
     });
-    tee_pipes(&mut child, &terminal);
-    *terminal.child.lock().await = Some(child);
+    pump(stdout, terminal.clone());
+    pump(stderr, terminal.clone());
     let id = format!("term-{}", next_id.fetch_add(1, Ordering::Relaxed));
     terminals.lock().await.insert(id.clone(), terminal);
     Ok(TerminalCreateResult {

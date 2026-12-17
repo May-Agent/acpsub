@@ -2,7 +2,7 @@
 name = "acpsub"
 version = "0.2.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.89"
 license = "MIT"
 readme = "README.md"
 description = "Any ACP agent as a resumable subagent over MCP"
@@ -10,10 +10,22 @@ repository = "https://github.com/lexoliu/acpsub"
 keywords = ["acp", "mcp", "agent", "subagent"]
 categories = ["api-bindings", "command-line-utilities"]
 
+[features]
+default = ["cli", "sessions-db"]
+# Find an adopted session's cwd in the agent's SQLite session database.
+sessions-db = ["dep:rusqlite"]
+# The `acpsub` binary and its own dependencies.
+cli = ["dep:clap", "dep:tracing-subscriber"]
+
+[[bin]]
+name = "acpsub"
+path = "src/main.rs"
+required-features = ["cli"]
+
 [dependencies]
-aither-core = "0.3"
-aither-mcp = { version = "0.3", default-features = false, features = ["server", "client"] }
-aither-acp = "0.3"
+aither-core = { git = "https://github.com/May-Agent/aither", branch = "main", default-features = false }
+aither-mcp = { git = "https://github.com/May-Agent/aither", branch = "main", default-features = false, features = ["server", "client"] }
+aither-acp = { git = "https://github.com/May-Agent/aither", branch = "main", default-features = false, features = ["process"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 schemars = "1.2"
@@ -22,12 +34,14 @@ dirs = "6"
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "fs", "process", "sync", "time", "io-util"] }
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
-clap = { version = "4", features = ["derive"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"], optional = true }
+clap = { version = "4", features = ["derive"], optional = true }
 futures-lite = "2"
 async-process = "2"
-jiff = "0.2"
-rusqlite = { version = "0.40.2", features = ["bundled"] }
+async-net = "2"
+libc = "0.2"
+jiff = { version = "0.2", features = ["serde"] }
+rusqlite = { version = "0.40.2", features = ["bundled"], optional = true }
 
 [dev-dependencies]
 tempfile = "3"
