@@ -27,10 +27,10 @@ use crate::state::AppState;
 
 /// The default retention window: a non-live session whose transcript was
 /// last written more than this long ago is pruned.
-pub const TRANSCRIPT_RETENTION: Duration = Duration::from_secs(3 * 24 * 60 * 60);
+pub const TRANSCRIPT_RETENTION: Duration = Duration::from_hours(72);
 
 /// How often the retention task prunes after the startup pass.
-const PRUNE_INTERVAL: Duration = Duration::from_secs(60 * 60);
+const PRUNE_INTERVAL: Duration = Duration::from_hours(1);
 
 /// What one pass freed.
 #[derive(Debug, Default)]

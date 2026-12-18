@@ -2,7 +2,7 @@
 name = "acpsub"
 version = "0.2.0"
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.100"
 license = "MIT"
 readme = "README.md"
 description = "Any ACP agent as a resumable subagent over MCP"
@@ -23,9 +23,9 @@ path = "src/main.rs"
 required-features = ["cli"]
 
 [dependencies]
-aither-core = { git = "https://github.com/May-Agent/aither", branch = "main", default-features = false }
-aither-mcp = { git = "https://github.com/May-Agent/aither", branch = "main", default-features = false, features = ["server", "client"] }
-aither-acp = { git = "https://github.com/May-Agent/aither", branch = "main", default-features = false, features = ["process"] }
+aither-core = { version = "0.32.0", default-features = false }
+aither-mcp = { version = "0.32.0", default-features = false, features = ["server", "client"] }
+aither-acp = { version = "0.32.0", default-features = false, features = ["process"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 schemars = "1.2"
