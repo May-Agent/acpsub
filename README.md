@@ -19,7 +19,7 @@ release; the installer puts `acpsub` on your `PATH`:
 
 ```sh
 curl --proto '=https' --tlsv1.2 -LsSf \
-  https://github.com/lexoliu/acpsub/releases/latest/download/acpsub-installer.sh | sh
+  https://github.com/May-Agent/acpsub/releases/latest/download/acpsub-installer.sh | sh
 ```
 
 From source instead:
