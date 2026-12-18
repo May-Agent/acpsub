@@ -6,7 +6,7 @@ rust-version = "1.100"
 license = "MIT"
 readme = "README.md"
 description = "Any ACP agent as a resumable subagent over MCP"
-repository = "https://github.com/lexoliu/acpsub"
+repository = "https://github.com/May-Agent/acpsub"
 keywords = ["acp", "mcp", "agent", "subagent"]
 categories = ["api-bindings", "command-line-utilities"]
 
