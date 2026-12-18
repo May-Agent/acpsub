@@ -87,7 +87,7 @@ jobs:
     outputs:
       # The `v<version>` tag for this run's release-plz release, empty when
       # it released nothing (a merge that changed no released package).
-      tag: ${{ steps.probe.outputs.tag }}
+      tag: ${{ steps.publish.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -103,35 +103,26 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       - name: Publish and tag
+        id: publish
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CARGO_REGISTRY_TOKEN: ${{ steps.crates-io-auth.outputs.token }}
-        run: release-plz release --git-token "$GITHUB_TOKEN"
-      # Whether this run released: release-plz tags the pushed commit, so
-      # the peeled `v<version>` tag points at github.sha exactly when this
-      # run released — an older tag existing on the remote is not a release
-      # and must not rerun the whole matrix on every main push.
-      - name: Probe the release tag
-        id: probe
         shell: bash
         run: |
           set -euo pipefail
-          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
-          tag="v${version}"
-          peeled="$(git ls-remote --tags origin "refs/tags/${tag}^{}" | cut -f1)"
-          if [[ "${peeled}" == "${{ github.sha }}" ]]; then
-            echo "tag=${tag}" >> "$GITHUB_OUTPUT"
-            echo "release-plz released ${tag} at ${peeled}."
-          else
-            echo "tag=" >> "$GITHUB_OUTPUT"
-            echo "release-plz released nothing this run."
-          fi
+          json="$(release-plz release --git-token "$GITHUB_TOKEN" -o json)"
+          printf '%s\n' "$json"
+          # release-plz may tag the release commit rather than the merge
+          # commit that triggered this run, so the outcome must come from
+          # its own structured output, never from where the tag points.
+          tag="$(jq -r '.releases[0].tag // empty' <<<"$json")"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
 
   dist:
     name: dist / ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
     needs: release
-    # On push this waits on the probe: a run that released nothing leaves
+    # On push this waits on the release output: a run that released nothing leaves
     # `tag` empty and skips the matrix. On dispatch the release job is
     # skipped outright — `always()` keeps a skipped need from cascading —
     # and the tag comes from the input instead.
