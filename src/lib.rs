@@ -15,8 +15,16 @@
 //! can resume one — whether acpsub spawned it or it was created elsewhere
 //! — with `session/load` when the agent supports it.
 
+#[cfg(unix)]
+pub mod client;
+#[cfg(not(unix))]
+#[path = "client_unsupported.rs"]
 pub mod client;
 pub mod config;
+#[cfg(unix)]
+pub mod daemon;
+#[cfg(not(unix))]
+#[path = "daemon_unsupported.rs"]
 pub mod daemon;
 pub mod error;
 pub mod executor;

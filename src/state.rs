@@ -728,6 +728,7 @@ impl Inner {
     /// Whether the session has work in flight a handover must wait out: a
     /// running turn, a permission request, an unresolved steer, or a turn
     /// end not yet recorded.
+    #[cfg(unix)]
     pub(crate) fn in_flight(&self) -> bool {
         matches!(self.status, Status::Running | Status::NeedsPermission)
             || !self.steer_pending.is_empty()
@@ -778,6 +779,7 @@ impl ClosingFlag {
 
     /// Clear a `HandingOff` mark after a failed ship — a `close` that
     /// landed meanwhile keeps its `Ending`.
+    #[cfg(unix)]
     pub(crate) fn clear_handoff(&self) {
         let _ = self.0.compare_exchange(
             Closing::HandingOff as u8,
