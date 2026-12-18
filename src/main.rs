@@ -658,6 +658,7 @@ fn parse_config_options(pairs: &[String]) -> acpsub::Result<Value> {
 /// new daemon, whose `daemon/resumed` answer is the report this prints.
 async fn restart(conn: DaemonConn, as_json: bool) -> Result<ExitCode, Box<dyn std::error::Error>> {
     let socket = conn.socket_path()?;
+    #[cfg(unix)]
     if async_net::unix::UnixStream::connect(&socket).await.is_err() {
         return Err(format!("no acpsub daemon at {}", socket.display()).into());
     }
