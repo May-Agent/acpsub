@@ -39,8 +39,9 @@ dependencies = [
 
 [[package]]
 name = "aither-acp"
-version = "0.31.0"
-source = "git+https://github.com/May-Agent/aither?branch=main#8cd7259ff354e82a48266c61cb4916422f3c34b2"
+version = "0.32.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5aea2833efcbf6a59bbe8efc3a576cba0b1aed286449df3d2ccc266ecad7cd53"
 dependencies = [
  "async-channel",
  "async-process",
@@ -56,8 +57,9 @@ dependencies = [
 
 [[package]]
 name = "aither-core"
-version = "0.31.0"
-source = "git+https://github.com/May-Agent/aither?branch=main#8cd7259ff354e82a48266c61cb4916422f3c34b2"
+version = "0.32.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0dd194714751a8052046b51989ab1450b3912aa41edd518fe2c864e272a2f601"
 dependencies = [
  "aither-derive",
  "askama",
@@ -74,8 +76,9 @@ dependencies = [
 
 [[package]]
 name = "aither-derive"
-version = "0.31.0"
-source = "git+https://github.com/May-Agent/aither?branch=main#8cd7259ff354e82a48266c61cb4916422f3c34b2"
+version = "0.32.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "82a2e65ab5027d029f35dc78d969d5ed1e7c8ff3c850922f6967f0d6a0ae6e0b"
 dependencies = [
  "convert_case",
  "proc-macro2",
@@ -86,8 +89,9 @@ dependencies = [
 
 [[package]]
 name = "aither-mcp"
-version = "0.31.0"
-source = "git+https://github.com/May-Agent/aither?branch=main#8cd7259ff354e82a48266c61cb4916422f3c34b2"
+version = "0.32.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7aec1452a1b409545ccf62e02fef796987b13f0a462a0a3be813620a0f66df4b"
 dependencies = [
  "aither-core",
  "arc-swap",

@@ -1494,17 +1494,15 @@ fn call_sessions(name: &str, args: &Value) -> Vec<String> {
     if name == "wait_any" {
         args.get("session_ids")
             .and_then(Value::as_array)
-            .map(|ids| {
+            .map_or_default(|ids| {
                 ids.iter()
                     .filter_map(|id| id.as_str().map(str::to_string))
                     .collect()
             })
-            .unwrap_or_default()
     } else if SESSION_TOOLS.contains(&name) {
         args.get("session_id")
             .and_then(Value::as_str)
-            .map(|id| vec![id.to_string()])
-            .unwrap_or_default()
+            .map_or_default(|id| vec![id.to_string()])
     } else {
         Vec::new()
     }

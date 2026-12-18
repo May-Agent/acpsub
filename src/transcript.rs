@@ -39,7 +39,7 @@ pub struct TranscriptWriter {
 impl TranscriptWriter {
     /// A writer with no file yet; records buffer until [`Self::bind`].
     #[must_use]
-    pub fn deferred() -> Self {
+    pub const fn deferred() -> Self {
         Self {
             file: None,
             path: PathBuf::new(),
